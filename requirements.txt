@@ -1,0 +1,6 @@
+google-adk
+python-pptx
+reportlab
+nest-asyncio
+openpyxl
+pandas
