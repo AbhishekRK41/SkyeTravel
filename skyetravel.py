@@ -1,341 +1,503 @@
-# ============================================
-#  CELL 1 — INSTALL & IMPORT
-# ============================================
-!pip install -q python-pptx reportlab nest-asyncio openpyxl
+"""SkyeTravel: a multi-agent travel planner built on Google ADK and Gemini.
 
-import os
-from kaggle_secrets import UserSecretsClient
+    python skyetravel.py --from Bengaluru --to Tokyo --start 2027-03-10 --end 2027-03-16
+
+Any trip detail left out is asked for interactively.
+"""
+
+from __future__ import annotations
+
+import argparse
 import asyncio
-import nest_asyncio
-nest_asyncio.apply()
+import os
+import re
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from xml.sax.saxutils import escape
 
-GOOGLE_API_KEY = UserSecretsClient().get_secret("GOOGLE_API_KEY")
-os.environ["GOOGLE_API_KEY"] = GOOGLE_API_KEY
-
+import pandas as pd
 from google.adk.agents import LlmAgent
-from google.adk.tools.google_search_tool import google_search
 from google.adk.models.google_llm import Gemini
 from google.adk.runners import InMemoryRunner
+from google.adk.tools import google_search
 from google.genai import types
-
-import json
-import re
-import pandas as pd
-import uuid
 from pptx import Presentation
-from reportlab.platypus import SimpleDocTemplate, Paragraph
+from pptx.util import Pt
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
-print("✅ Setup complete")
+DEFAULT_MODEL = "gemini-3.8-flash"
+MAX_TRIP_DAYS = 30
 
-# ============================================
-#  CELL 2 — CONFIGURE TRIP
-# ============================================
-ORIGIN = "Bangalore"
-DESTINATION = "Bangkok"
-START_DATE = "2025-12-10"
-END_DATE = "2025-12-15"
-TRAVELERS = 2
-PREFERENCES = "temples, markets, river cruise"
 
-print(f"""
-Trip Configuration:
-  {ORIGIN} → {DESTINATION}
-  {START_DATE} to {END_DATE}
-  {TRAVELERS} travelers
-  Interests: {PREFERENCES}
-""")
+class SkyeTravelError(Exception):
+    """A problem worth showing to the user as a plain message."""
 
-# ============================================
-#  CELL 3 — CREATE & RUN AGENT
-# ============================================
-agent = LlmAgent(
-    name="TravelPlanner",
-    model=Gemini(
-        model="gemini-2.0-flash-exp",
-        generation_config=types.GenerateContentConfig(
-            temperature=0.7,
-            max_output_tokens=8000,
-            response_mime_type="application/json"
+
+# --------------------------------------------------------------------------
+# Data models
+# --------------------------------------------------------------------------
+class Trip(BaseModel):
+    """What the user asks for."""
+
+    origin: str = Field(min_length=1)
+    destination: str = Field(min_length=1)
+    start_date: date
+    end_date: date
+    travelers: int = Field(default=1, ge=1)
+    preferences: str = "popular sights and local food"
+    currency: str = "USD"
+
+    @field_validator("origin", "destination", "preferences", "currency", mode="before")
+    @classmethod
+    def _strip(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def _check_dates(self):
+        if self.start_date < date.today():
+            raise ValueError(f"start date {self.start_date} is in the past")
+        if self.end_date < self.start_date:
+            raise ValueError("end date is before the start date")
+        if self.days > MAX_TRIP_DAYS:
+            raise ValueError(f"trip is longer than {MAX_TRIP_DAYS} days")
+        return self
+
+    @property
+    def days(self) -> int:
+        return (self.end_date - self.start_date).days + 1
+
+    def describe(self) -> str:
+        return (
+            f"Origin: {self.origin}\n"
+            f"Destination: {self.destination}\n"
+            f"Dates: {self.start_date} to {self.end_date} ({self.days} days)\n"
+            f"Travelers: {self.travelers}\n"
+            f"Interests: {self.preferences}\n"
+            f"Currency for all prices: {self.currency}"
         )
-    ),
-    instruction="""You are a travel planner. Use google_search to find real information.
-    
-Output ONLY valid JSON:
-{
-  "flights": [{"airline": "X", "price": "$Y", "duration": "Zh"}],
-  "hotels": [{"name": "X", "price": "$Y", "rating": "Z"}],
-  "attractions": [{"name": "X", "cost": "$Y"}],
-  "daily_plan": [{"day": 1, "activities": ["X", "Y"]}]
-}""",
-    tools=[google_search]
-)
 
-runner = InMemoryRunner(agent=agent)
 
-prompt = f"""Plan a trip from {ORIGIN} to {DESTINATION}, {START_DATE} to {END_DATE}, {TRAVELERS} people.
-Search for: flights, hotels, {PREFERENCES}.
-Return JSON itinerary."""
+class Flight(BaseModel):
+    airline: str
+    route: str
+    price: str
+    duration: str
 
-print("Running agent...")
 
-async def get_itinerary():
-    return await runner.run_debug(user_messages=prompt, quiet=True)
+class Hotel(BaseModel):
+    name: str
+    area: str
+    price: str
+    rating: str
 
-result = asyncio.run(get_itinerary())
-print(f"✅ Got {len(result)} events")
 
-# ============================================
-#  CELL 4 — EXTRACT & CLEAN TEXT
-# ============================================
-text = ""
-for event in result:
-    if hasattr(event, 'content') and event.content:
-        if hasattr(event.content, 'parts') and event.content.parts:
-            for part in event.content.parts:
-                if hasattr(part, 'text'):
-                    text += part.text
+class Attraction(BaseModel):
+    name: str
+    type: str
+    cost: str
 
-# Clean up markdown code fences if present
-if text.strip().startswith('```'):
-    text = re.sub(r'^```(?:json)?\s*', '', text)
-    text = re.sub(r'\s*```\s*$', '', text)
-    print("🧹 Removed markdown code fences")
 
-print(f"Extracted {len(text)} characters")
-print("\nCleaned response preview:")
-print(text[:500] if text else "No text found")
+class DayPlan(BaseModel):
+    day: int
+    activities: list[str]
 
-# ============================================
-#  CELL 5 — PARSE OR CREATE FALLBACK
-# ============================================
-itinerary = None
-partial_data = {}
 
-if text:
+class Cost(BaseModel):
+    category: str
+    estimate: str
+
+
+class Itinerary(BaseModel):
+    """What the itinerary agent must return."""
+
+    flights: list[Flight]
+    hotels: list[Hotel]
+    attractions: list[Attraction]
+    daily_plan: list[DayPlan]
+    estimated_costs: list[Cost]
+    tips: list[str]
+
+
+class Source(BaseModel):
+    title: str
+    url: str
+
+
+class TravelPlan(BaseModel):
+    trip: Trip
+    itinerary: Itinerary
+    sources: list[Source]
+
+
+# --------------------------------------------------------------------------
+# Agents
+# --------------------------------------------------------------------------
+RESEARCH_RULES = """
+Use google_search. Report only what the search results support, and say so
+plainly when something could not be found. Never invent names or prices.
+Write prices with the currency code, for example "USD 120"."""
+
+
+def build_agents(model) -> tuple[LlmAgent, LlmAgent, LlmAgent]:
+    flight_agent = LlmAgent(
+        name="flight_agent",
+        model=model,
+        instruction="You research flights. Find 3 to 5 options for the trip: "
+        "airline, route, approximate return price per person and duration."
+        + RESEARCH_RULES,
+        tools=[google_search],
+    )
+    destination_agent = LlmAgent(
+        name="destination_agent",
+        model=model,
+        instruction="You research destinations. Find 3 to 5 hotels (area, price "
+        "per night, rating), 5 to 10 attractions matching the traveler's "
+        "interests (type, entry cost), typical daily food and transport costs, "
+        "and practical local tips." + RESEARCH_RULES,
+        tools=[google_search],
+    )
+    itinerary_agent = LlmAgent(
+        name="itinerary_agent",
+        model=model,
+        instruction="You turn research notes into an itinerary. Use only flights, "
+        "hotels, attractions and prices found in the notes. If the notes have "
+        "none for a section, return an empty list; if one detail is missing, "
+        'write "unknown". Give exactly one daily_plan entry per trip day, '
+        "numbered from 1, allowing for arrival and departure. In "
+        "estimated_costs, state whether each amount is per person or total. "
+        "Write place names in Latin script.",
+        output_schema=Itinerary,
+    )
+    return flight_agent, destination_agent, itinerary_agent
+
+
+async def run_agent(agent: LlmAgent, prompt: str) -> tuple[str, list[Source]]:
+    """Run one agent once; return its final text and the web pages it used."""
+    runner = InMemoryRunner(agent=agent, app_name="skyetravel")
+    session = await runner.session_service.create_session(
+        app_name="skyetravel", user_id="traveler"
+    )
+    message = types.Content(role="user", parts=[types.Part(text=prompt)])
+
+    text = ""
+    sources: list[Source] = []
+    async for event in runner.run_async(
+        user_id="traveler", session_id=session.id, new_message=message
+    ):
+        if event.error_code:
+            raise SkyeTravelError(
+                f"{agent.name} failed: {event.error_message or event.error_code}"
+            )
+        if event.grounding_metadata:
+            for chunk in event.grounding_metadata.grounding_chunks or []:
+                if chunk.web and chunk.web.uri:
+                    sources.append(
+                        Source(title=chunk.web.title or chunk.web.uri, url=chunk.web.uri)
+                    )
+        if event.is_final_response() and event.content:
+            text += "".join(
+                part.text
+                for part in event.content.parts or []
+                if part.text and not part.thought
+            )
+    if not text.strip():
+        raise SkyeTravelError(f"{agent.name} returned an empty answer")
+    return text, sources
+
+
+def parse_itinerary(text: str, trip: Trip) -> Itinerary:
+    itinerary = Itinerary.model_validate_json(text)
+    numbers = [entry.day for entry in itinerary.daily_plan]
+    if numbers != list(range(1, trip.days + 1)):
+        raise ValueError(f"daily_plan must cover days 1 to {trip.days}, got {numbers}")
+    return itinerary
+
+
+async def plan_trip(trip: Trip, model=None) -> TravelPlan:
+    """Research in parallel, then build a validated itinerary."""
+    if model is None:
+        model = Gemini(
+            model=os.environ.get("SKYETRAVEL_MODEL", DEFAULT_MODEL),
+            retry_options=types.HttpRetryOptions(attempts=3),
+        )
+    flight_agent, destination_agent, itinerary_agent = build_agents(model)
+    details = trip.describe()
+
+    (flights, flight_sources), (destination, destination_sources) = await asyncio.gather(
+        run_agent(flight_agent, details), run_agent(destination_agent, details)
+    )
+
+    prompt = (
+        f"TRIP\n{details}\n\nFLIGHT NOTES\n{flights}\n\n"
+        f"DESTINATION NOTES\n{destination}"
+    )
+    text, _ = await run_agent(itinerary_agent, prompt)
     try:
-        itinerary = json.loads(text)
-        print("\n✅ JSON parsed successfully")
-    except json.JSONDecodeError as e:
-        print(f"\n⚠️ JSON incomplete (error at char {e.pos}), extracting partial data...")
-        print(f"Text length: {len(text)} chars")
-        print(f"Last 100 chars: ...{text[-100:]}")
-        
-        open_braces = text.count('{') - text.count('}')
-        open_brackets = text.count('[') - text.count(']')
-        print(f"Open braces: {open_braces}, Open brackets: {open_brackets}")
-        
-        attempts = [
-            ("original", text),
-            ("add_braces", text + '}' * open_braces + ']' * open_brackets),
-            ("simple_close", text.rstrip(',\n ') + ']}}'),
-            ("double_close", text.rstrip(',\n ') + ']}]}'),
-            ("triple_close", text.rstrip(',\n ') + '}]}}'),
-        ]
-        
-        for method, attempt in attempts:
-            try:
-                partial_data = json.loads(attempt)
-                print(f"✅ Extracted with '{method}': {list(partial_data.keys())}")
-                if partial_data.get('flights'):
-                    print(f"   ✈️  Found {len(partial_data['flights'])} flights")
-                if partial_data.get('hotels'):
-                    print(f"   🏨 Found {len(partial_data['hotels'])} hotels")
-                if partial_data.get('attractions'):
-                    print(f"   🎯 Found {len(partial_data['attractions'])} attractions")
-                break
-            except Exception as ex:
-                print(f"   ❌ '{method}' failed: {str(ex)[:60]}")
+        itinerary = parse_itinerary(text, trip)
+    except ValueError as error:  # includes pydantic's ValidationError
+        retry = f"{prompt}\n\nYour previous answer was rejected: {error}\nFix it."
+        text, _ = await run_agent(itinerary_agent, retry)
+        try:
+            itinerary = parse_itinerary(text, trip)
+        except ValueError as second_error:
+            raise SkyeTravelError(
+                f"The model did not return a usable itinerary: {second_error}"
+            ) from second_error
 
-if not itinerary:
-    print("\n📝 Building final itinerary...")
-    
-    flights_data = partial_data.get('flights')
-    hotels_data = partial_data.get('hotels')
-    attractions_data = partial_data.get('attractions')
-    
-    if flights_data:
-        print(f"✅ Using {len(flights_data)} real flights from search")
-    else:
-        print("ℹ️  Using template flights")
-        flights_data = [
-            {"airline": "IndiGo / Thai Airways", "price": "$400-600", "duration": "3-4h", "route": f"{ORIGIN}-{DESTINATION}"}
-        ]
-    
-    if hotels_data:
-        print(f"✅ Using {len(hotels_data)} real hotels from search")
-    else:
-        print("ℹ️  Using template hotels")
-        hotels_data = [
-            {"name": "Hotel recommendations", "price": "$50-150/night", "rating": "4 stars", "area": "Sukhumvit / Silom"},
-            {"name": "Search booking.com", "price": "$100-200/night", "rating": "5 stars", "area": "Riverside"}
-        ]
-    
-    if attractions_data:
-        print(f"✅ Using {len(attractions_data)} real attractions from search")
-    else:
-        print("ℹ️  Using template attractions")
-        attractions_data = [
-            {"name": "Grand Palace", "cost": "$15", "type": "Temple"},
-            {"name": "Wat Pho", "cost": "$5", "type": "Temple"},
-            {"name": "Wat Arun", "cost": "$3", "type": "Temple"},
-            {"name": "Chatuchak Market", "cost": "Free entry", "type": "Market"},
-            {"name": "Chao Phraya River Cruise", "cost": "$30-50", "type": "Cruise"}
-        ]
-    
-    itinerary = {
-        "trip_summary": {
-            "from": ORIGIN,
-            "to": DESTINATION,
-            "dates": f"{START_DATE} to {END_DATE}",
-            "travelers": TRAVELERS
-        },
-        "flights": flights_data,
-        "hotels": hotels_data,
-        "attractions": attractions_data,
-        "daily_plan": partial_data.get('daily_plan', [
-            {"day": 1, "date": "2025-12-10", "activities": ["Arrival", "Check-in hotel", "Explore nearby area"]},
-            {"day": 2, "date": "2025-12-11", "activities": ["Grand Palace", "Wat Pho", "Chatuchak Market"]},
-            {"day": 3, "date": "2025-12-12", "activities": ["Wat Arun", "River cruise", "Asiatique night market"]},
-            {"day": 4, "date": "2025-12-13", "activities": ["Damnoen Saduak Floating Market", "Shopping"]},
-            {"day": 5, "date": "2025-12-14", "activities": ["Relaxation", "Last-minute shopping", "Prepare for departure"]},
-            {"day": 6, "date": "2025-12-15", "activities": ["Check-out", "Flight back to Bangalore"]}
-        ]),
-        "estimated_costs": {
-            "flights": "$400-600 per person",
-            "hotels": "$250-500 total (5 nights)",
-            "attractions": "$100-150 per person",
-            "food": "$200-300 per person",
-            "total": "$950-1550 per person"
-        },
-        "tips": [
-            "Use BTS Skytrain for easy transport",
-            "Download Grab app for taxis",
-            "Dress modestly for temples (cover shoulders and knees)",
-            "Carry small bills for markets",
-            "Book river cruise in advance during peak season"
-        ]
+    unique = {source.url: source for source in flight_sources + destination_sources}
+    return TravelPlan(trip=trip, itinerary=itinerary, sources=list(unique.values()))
+
+
+# --------------------------------------------------------------------------
+# Exports
+# --------------------------------------------------------------------------
+def _safe_cell(value):
+    """Stop spreadsheets from running web-sourced text as a formula."""
+    if isinstance(value, str) and value.startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
+def build_tables(plan: TravelPlan) -> dict[str, pd.DataFrame]:
+    trip, itinerary = plan.trip, plan.itinerary
+
+    def table(model, items):
+        return pd.DataFrame(
+            [item.model_dump() for item in items], columns=list(model.model_fields)
+        )
+
+    daily = pd.DataFrame(
+        [
+            {
+                "day": entry.day,
+                "date": (trip.start_date + timedelta(days=entry.day - 1)).isoformat(),
+                "activities": "; ".join(entry.activities),
+            }
+            for entry in itinerary.daily_plan
+        ],
+        columns=["day", "date", "activities"],
+    )
+    tables = {
+        "Summary": pd.DataFrame([trip.model_dump(mode="json")]),
+        "Flights": table(Flight, itinerary.flights),
+        "Hotels": table(Hotel, itinerary.hotels),
+        "Attractions": table(Attraction, itinerary.attractions),
+        "Daily Plan": daily,
+        "Costs": table(Cost, itinerary.estimated_costs),
+        "Tips": pd.DataFrame({"tip": itinerary.tips}),
+        "Sources": table(Source, plan.sources),
     }
-    
-    if partial_data:
-        sources = []
-        if partial_data.get('flights'):
-            sources.append("flights")
-        if partial_data.get('hotels'):
-            sources.append("hotels")
-        if partial_data.get('attractions'):
-            sources.append("attractions")
-        if sources:
-            itinerary["data_source"] = f"Real search data: {', '.join(sources)}. Other sections: curated recommendations"
+    return {name: frame.map(_safe_cell) for name, frame in tables.items()}
 
-print("\n📋 Final Itinerary Summary:")
-print(f"  Flights: {len(itinerary['flights'])} options")
-print(f"  Hotels: {len(itinerary['hotels'])} options")
-print(f"  Attractions: {len(itinerary['attractions'])} places")
-print(f"  Daily plan: {len(itinerary['daily_plan'])} days")
 
-# ============================================
-#  CELL 6 — EXPORT CSV FILES
-# ============================================
-def safe_df(data, default_cols):
-    if not data:
-        return pd.DataFrame(columns=default_cols)
-    return pd.DataFrame(data)
+def build_sections(plan: TravelPlan) -> dict[str, list[str]]:
+    """Readable lines per section, shared by the PDF and the slides."""
+    trip, itinerary = plan.trip, plan.itinerary
+    sections = {
+        "Flights": [
+            f"{f.airline}: {f.route}, {f.duration}, {f.price}" for f in itinerary.flights
+        ],
+        "Hotels": [
+            f"{h.name} ({h.area}): {h.price}, rating {h.rating}" for h in itinerary.hotels
+        ],
+        "Attractions": [
+            f"{a.name} ({a.type}): {a.cost}" for a in itinerary.attractions
+        ],
+        "Daily Plan": [
+            f"Day {d.day}, {trip.start_date + timedelta(days=d.day - 1):%a %d %b}: "
+            + "; ".join(d.activities)
+            for d in itinerary.daily_plan
+        ],
+        "Estimated Costs": [
+            f"{c.category}: {c.estimate}" for c in itinerary.estimated_costs
+        ],
+        "Tips": itinerary.tips,
+    }
+    return {name: lines or ["Nothing found."] for name, lines in sections.items()}
 
-base = f"Bangkok_Trip_{uuid.uuid4().hex[:4]}"
 
-df1 = safe_df([itinerary.get('trip_summary', {})], ['from', 'to', 'dates', 'travelers'])
-f1 = f"{base}_summary.csv"
-df1.to_csv(f1, index=False)
+def _pdf_font() -> str:
+    """Use DejaVu Sans if installed: the built-in PDF fonts lack symbols like ₹."""
+    folders = [Path("/usr/share/fonts"), Path.home() / ".fonts"]
+    folders += [Path(p) / "matplotlib/mpl-data/fonts/ttf" for p in sys.path if p]
+    for folder in folders:
+        found = next(folder.rglob("DejaVuSans.ttf"), None) if folder.is_dir() else None
+        if found:
+            pdfmetrics.registerFont(TTFont("DejaVuSans", str(found)))
+            return "DejaVuSans"
+    return "Helvetica"
 
-df2 = safe_df(itinerary.get('flights', []), ['airline', 'price', 'duration'])
-f2 = f"{base}_flights.csv"
-df2.to_csv(f2, index=False)
 
-df3 = safe_df(itinerary.get('hotels', []), ['name', 'price', 'rating'])
-f3 = f"{base}_hotels.csv"
-df3.to_csv(f3, index=False)
+def export_pdf(plan: TravelPlan, path: Path) -> None:
+    font = _pdf_font()
+    styles = getSampleStyleSheet()
+    for name in ("Title", "Heading2", "Normal"):
+        styles[name].fontName = font
+    trip = plan.trip
 
-df4 = safe_df(itinerary.get('attractions', []), ['name', 'cost'])
-f4 = f"{base}_attractions.csv"
-df4.to_csv(f4, index=False)
+    story = [
+        Paragraph(escape(f"Trip to {trip.destination}"), styles["Title"]),
+        Paragraph(
+            escape(
+                f"From {trip.origin}, {trip.start_date} to {trip.end_date}, "
+                f"travelers: {trip.travelers}"
+            ),
+            styles["Normal"],
+        ),
+    ]
+    for name, lines in build_sections(plan).items():
+        story += [Spacer(1, 10), Paragraph(name, styles["Heading2"])]
+        story += [Paragraph(escape(f"- {line}"), styles["Normal"]) for line in lines]
+    if plan.sources:
+        story += [Spacer(1, 10), Paragraph("Sources", styles["Heading2"])]
+        story += [
+            Paragraph(
+                f'<a href="{escape(s.url, {chr(34): "&quot;"})}" color="blue">'
+                f"{escape(s.title)}</a>",
+                styles["Normal"],
+            )
+            for s in plan.sources
+        ]
+    SimpleDocTemplate(str(path), title=f"Trip to {trip.destination}").build(story)
 
-df5 = safe_df(itinerary.get('daily_plan', []), ['day', 'date', 'activities'])
-f5 = f"{base}_daily_plan.csv"
-df5.to_csv(f5, index=False)
 
-print(f"""
-✅ CSV files exported:
-  • {f1}
-  • {f2}
-  • {f3}
-  • {f4}
-  • {f5}
-""")
+def export_pptx(plan: TravelPlan, path: Path, max_chars: int = 480) -> None:
+    trip = plan.trip
+    deck = Presentation()
+    cover = deck.slides.add_slide(deck.slide_layouts[0])
+    cover.shapes.title.text = f"Trip to {trip.destination}"
+    cover.placeholders[1].text = (
+        f"{trip.start_date} to {trip.end_date}\nTravelers: {trip.travelers}"
+    )
 
-# ============================================
-#  CELL 7 — EXPORT EXCEL
-# ============================================
-excel_file = f"{base}_complete.xlsx"
+    for name, lines in build_sections(plan).items():
+        # Start a new slide whenever the text would run off the current one.
+        pages: list[list[str]] = [[]]
+        for line in lines:
+            used = sum(max(len(item), 60) for item in pages[-1])
+            if pages[-1] and used + max(len(line), 60) > max_chars:
+                pages.append([])
+            pages[-1].append(line)
+        for number, page in enumerate(pages):
+            slide = deck.slides.add_slide(deck.slide_layouts[1])
+            slide.shapes.title.text = name if number == 0 else f"{name} (continued)"
+            frame = slide.placeholders[1].text_frame
+            frame.text = "\n".join(page)
+            for paragraph in frame.paragraphs:
+                paragraph.font.size = Pt(18)
+    deck.save(str(path))
 
-with pd.ExcelWriter(excel_file, engine='openpyxl') as writer:
-    df1.to_excel(writer, sheet_name='Summary', index=False)
-    df2.to_excel(writer, sheet_name='Flights', index=False)
-    df3.to_excel(writer, sheet_name='Hotels', index=False)
-    df4.to_excel(writer, sheet_name='Attractions', index=False)
-    df5.to_excel(writer, sheet_name='Daily Plan', index=False)
 
-print(f"✅ Excel file: {excel_file}")
+def export_all(plan: TravelPlan, output_dir: str | Path = "output") -> list[Path]:
+    """Write JSON, CSV, Excel, PDF and PowerPoint files; return their paths."""
+    slug = re.sub(r"[^\w-]+", "_", plan.trip.destination).strip("_") or "trip"
+    folder = Path(output_dir) / f"{slug}_{datetime.now():%Y%m%d_%H%M%S}"
+    folder.mkdir(parents=True)
 
-# ============================================
-#  CELL 8 — EXPORT PDF
-# ============================================
-pdf_file = f"{base}_itinerary.pdf"
-styles = getSampleStyleSheet()
-doc = SimpleDocTemplate(pdf_file)
-story = []
+    files = [folder / "itinerary.json"]
+    files[0].write_text(plan.model_dump_json(indent=2), encoding="utf-8")
 
-story.append(Paragraph(f"<b>Trip to {DESTINATION}</b>", styles["Title"]))
-story.append(Paragraph(f"{START_DATE} to {END_DATE}", styles["Normal"]))
-story.append(Paragraph("<br/><br/>", styles["Normal"]))
+    tables = build_tables(plan)
+    for name, frame in tables.items():
+        files.append(folder / f"{name.lower().replace(' ', '_')}.csv")
+        frame.to_csv(files[-1], index=False, encoding="utf-8-sig")
 
-for section, data in itinerary.items():
-    story.append(Paragraph(f"<b>{section.replace('_', ' ').title()}</b>", styles["Heading2"]))
-    story.append(Paragraph(str(data)[:400], styles["Normal"]))
-    story.append(Paragraph("<br/>", styles["Normal"]))
+    files.append(folder / "itinerary.xlsx")
+    with pd.ExcelWriter(files[-1], engine="openpyxl") as writer:
+        for name, frame in tables.items():
+            frame.to_excel(writer, sheet_name=name, index=False)
 
-doc.build(story)
-print(f"✅ PDF file: {pdf_file}")
+    files.append(folder / "itinerary.pdf")
+    export_pdf(plan, files[-1])
+    files.append(folder / "itinerary.pptx")
+    export_pptx(plan, files[-1])
+    return files
 
-# ============================================
-#  CELL 9 — EXPORT POWERPOINT
-# ============================================
-ppt_file = f"{base}_presentation.pptx"
-prs = Presentation()
 
-slide = prs.slides.add_slide(prs.slide_layouts[0])
-slide.shapes.title.text = f"Trip to {DESTINATION}"
-slide.placeholders[1].text = f"{START_DATE} to {END_DATE}\n{TRAVELERS} travelers"
+# --------------------------------------------------------------------------
+# Command line
+# --------------------------------------------------------------------------
+def load_api_key() -> None:
+    """Find GOOGLE_API_KEY in the environment, Colab secrets or Kaggle secrets."""
+    if os.environ.get("GOOGLE_API_KEY"):
+        return
+    key = None
+    try:
+        if "google.colab" in sys.modules:
+            from google.colab import userdata
 
-slide2 = prs.slides.add_slide(prs.slide_layouts[1])
-slide2.shapes.title.text = "Trip Details"
-content = f"""Flights: {len(itinerary.get('flights', []))} options
-Hotels: {len(itinerary.get('hotels', []))} recommendations  
-Attractions: {len(itinerary.get('attractions', []))} places
-Days: {len(itinerary.get('daily_plan', []))} day itinerary"""
-slide2.placeholders[1].text = content
+            key = userdata.get("GOOGLE_API_KEY")
+        elif "KAGGLE_KERNEL_RUN_TYPE" in os.environ:
+            from kaggle_secrets import UserSecretsClient
 
-prs.save(ppt_file)
-print(f"✅ PowerPoint file: {ppt_file}")
+            key = UserSecretsClient().get_secret("GOOGLE_API_KEY")
+    except Exception as error:
+        raise SkyeTravelError(f"Could not read the GOOGLE_API_KEY secret: {error}") from error
+    if not key:
+        raise SkyeTravelError(
+            "GOOGLE_API_KEY is not set. Get a key at https://aistudio.google.com/apikey"
+        )
+    os.environ["GOOGLE_API_KEY"] = key
 
-print(f"""
-🎉 ALL EXPORTS COMPLETE!
 
-Files created:
-  📊 {excel_file} (Excel with all data)
-  📄 {pdf_file} (PDF itinerary)
-  🎯 {ppt_file} (PowerPoint presentation)
-  📋 5 CSV files (individual sections)
+def read_trip(argv: list[str] | None = None) -> tuple[Trip, str]:
+    parser = argparse.ArgumentParser(description="Plan a trip with AI agents.")
+    parser.add_argument("--from", dest="origin", help="departure city")
+    parser.add_argument("--to", dest="destination", help="destination city")
+    parser.add_argument("--start", dest="start_date", help="YYYY-MM-DD")
+    parser.add_argument("--end", dest="end_date", help="YYYY-MM-DD")
+    parser.add_argument("--travelers", help="number of people (default 1)")
+    parser.add_argument("--interests", dest="preferences", help='e.g. "food, museums"')
+    parser.add_argument("--currency", help="currency code for prices (default USD)")
+    parser.add_argument("--output", default="output", help="output folder")
+    values = vars(parser.parse_args(argv))
+    output = values.pop("output")
 
-Total: 8 files ready to download!
-""")
+    questions = {
+        "origin": "From (city): ",
+        "destination": "To (city): ",
+        "start_date": "Start date (YYYY-MM-DD): ",
+        "end_date": "End date (YYYY-MM-DD): ",
+    }
+    missing = [name for name in questions if not values[name]]
+    if missing and not sys.stdin.isatty():
+        parser.error("--from, --to, --start and --end are required")
+    for name in missing:
+        values[name] = input(questions[name])
+
+    try:
+        return Trip(**{k: v for k, v in values.items() if v is not None}), output
+    except ValidationError as error:
+        problems = "; ".join(
+            f"{'.'.join(map(str, e['loc']))}: {e['msg']}".removeprefix(": ").replace("Value error, ", "")
+            for e in error.errors()
+        )
+        parser.error(problems)
+
+
+def main(argv: list[str] | None = None) -> int:
+    trip, output = read_trip(argv)
+    try:
+        load_api_key()
+        print(f"Planning {trip.origin} to {trip.destination}, {trip.days} days...")
+        plan = asyncio.run(plan_trip(trip))
+        files = export_all(plan, output)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+    if not plan.sources:
+        print("Warning: no web sources were returned, so check every price yourself.")
+    print(f"Done. {len(files)} files saved in {files[0].parent}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

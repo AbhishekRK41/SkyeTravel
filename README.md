@@ -1,7 +1,7 @@
 # SkyeTravel — AI-Powered Multi-Agent Travel Concierge
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/AbhishekRK41/SkyeTravel/blob/main/skyetravel.ipynb)
 
-SkyeTravel is a multi-agent travel planner built on the Google Agent Development Kit (ADK) and Gemini models. It takes trip parameters, researches flights/hotels/attractions with live web search, assembles a full itinerary, and exports it as CSV, Excel, PDF, and PPT.
+SkyeTravel is a multi-agent travel planner built on the Google Agent Development Kit (ADK) and Gemini models. Give it any origin, destination and dates; it researches flights, hotels and attractions with live web search, builds a day-by-day itinerary, and exports it as JSON, CSV, Excel, PDF and PowerPoint.
 
 ## Problem
 
@@ -9,50 +9,54 @@ Planning a trip means juggling flight search, hotel comparisons, and attraction 
 
 ## How it works
 
-SkyeTravel delegates responsibility across specialized agents orchestrated by a root agent:
-
-- **Flight Agent** — searches for flight options via `google_search`
-- **Destination Agent** — searches for hotels and attractions
-- **Itinerary Agent** — merges everything into a structured day-by-day JSON plan
+- **Flight agent** and **destination agent** research in parallel with `google_search`
+- **Itinerary agent** turns their notes into structured data that matches a fixed schema
+- `plan_trip()` runs the agents, validates the result and retries a bad answer once
 
 ```mermaid
 flowchart TD
-    A[User Inputs] --> B[SkyeTravel Root / Orchestrator Agent]
-    B --> C[Flight Agent - google_search]
-    B --> D[Destination Agent - google_search]
-    B --> E[Itinerary Agent - JSON Builder]
-    C --> F[Combined JSON]
-    D --> F
-    E --> F
-    F --> G[Export: CSV / Excel / PDF / PPT]
+    A[Trip details] --> B[Flight agent - google_search]
+    A --> C[Destination agent - google_search]
+    B --> D[Itinerary agent]
+    C --> D
+    D --> E[Validation]
+    E --> F[JSON / CSV / Excel / PDF / PPT]
 ```
 
-## Features
-
-- Real-world flight/hotel/attraction data via the `google_search` tool
-- Custom itinerary-joining tool to merge agent outputs
-- Session/state management via `InMemoryRunner`
-- Export to CSV, Excel, PDF, and PowerPoint
-- Runs end-to-end inside a single notebook
+If research or planning fails, you get an error. SkyeTravel never fills gaps with template data.
 
 ## Setup
 
-**Requirements:**
-- Python 3.10+
-- A Google API key (Gemini access), set as the environment variable `GOOGLE_API_KEY` (or as a Colab/Kaggle secret)
+Needs Python 3.11+ and a [Gemini API key](https://aistudio.google.com/apikey).
 
 ```bash
-pip install -q python-pptx reportlab nest-asyncio openpyxl google-adk
+pip install -r requirements.txt
+export GOOGLE_API_KEY="your-key"
 ```
 
 ## Usage
 
-1. Open `skyetravel.ipynb` in Colab (use the badge above) or any Jupyter environment.
-2. Set `GOOGLE_API_KEY` in your notebook secrets/environment.
-3. Set your trip parameters in the config cell.
-4. Run all cells — the agents research and assemble the itinerary, then export it to your chosen formats.
+```bash
+python skyetravel.py --from Bengaluru --to Tokyo --start 2027-03-10 --end 2027-03-16 \
+    --travelers 2 --interests "food, temples" --currency INR
+```
 
-A plain-script version of the same pipeline is available as [`skyetravel.py`](./skyetravel.py).
+Run `python skyetravel.py` with no options to be asked for the details. Files are saved in `output/`.
+
+To use the notebook, open it with the badge above, add `GOOGLE_API_KEY` to your Colab or Kaggle secrets, fill in the trip cell and run all cells.
+
+The model defaults to `gemini-3.8-flash`. Set `SKYETRAVEL_MODEL` to use another.
+
+Prices come from web search, not a booking system, so check the linked sources before you book.
+
+## Tests
+
+```bash
+pip install pytest
+pytest
+```
+
+The tests use a scripted model, so they need no API key.
 
 ## License
 
